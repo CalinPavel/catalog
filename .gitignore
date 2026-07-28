@@ -37,3 +37,9 @@ terraform.rc
 
 # Lock file - see note below
 # .terraform.lock.hcl
+
+# macOS
+.DS_Store
+
+# Serverless Framework
+.serverless/

@@ -45,7 +45,6 @@ def _response(status_code, body):
 
 
 def _decimal_default(obj):
-    # DynamoDB resource returns numbers as Decimal, which json.dumps can't serialize
     if isinstance(obj, Decimal):
         return int(obj) if obj % 1 == 0 else float(obj)
     raise TypeError
@@ -55,7 +54,6 @@ def list_products(event, context):
     result = table.scan()
     items = result["Items"]
 
-    # Scan returns max 1MB per call - follow pagination for larger tables
     while "LastEvaluatedKey" in result:
         result = table.scan(ExclusiveStartKey=result["LastEvaluatedKey"])
         items.extend(result["Items"])
