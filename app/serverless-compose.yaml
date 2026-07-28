@@ -1,0 +1,9 @@
+# serverless-compose.yml
+services:
+  db:
+    path: services/db
+
+  products-api:
+    path: services/app
+    dependsOn:
+      - shared-resources

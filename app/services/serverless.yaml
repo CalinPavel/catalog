@@ -1,0 +1,261 @@
+service: api
+
+frameworkVersion: '4'
+
+provider:
+  name: aws
+  runtime: python3.12
+  region: eu-west-3
+  stage: ${opt:stage, 'dev'}
+  memorySize: 256
+  timeout: 15
+  httpApi:
+    cors:
+      allowedOrigins:
+        - http://localhost:3000
+        - https://d1k1gp7jltelgp.cloudfront.net
+      allowedHeaders:
+        - Content-Type
+      allowedMethods:
+        - GET
+        - POST
+
+  vpc:
+    securityGroupIds:
+      - !Ref LambdaSecurityGroup
+    subnetIds:
+      - !Ref PrivateSubnet
+  iam:
+    role:
+      name: ${self:service}-${self:provider.stage}-lambda-role
+      statements:
+        - Effect: Allow
+          Action:
+            - ec2:CreateNetworkInterface
+            - ec2:DescribeNetworkInterfaces
+            - ec2:DeleteNetworkInterface
+            - ec2:AssignPrivateIpAddresses
+            - ec2:UnassignPrivateIpAddresses
+          Resource: '*'
+        - Effect: Allow
+          Action:
+            - sqs:SendMessage
+          Resource: !GetAtt OrdersSqs.Arn
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+            - dynamodb:GetItem
+            - dynamodb:UpdateItem
+          Resource:
+            - !GetAtt ProductsTable.Arn
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+          Resource:
+            - !GetAtt OrdersTable.Arn
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+            - dynamodb:GetItem
+            - dynamodb:UpdateItem
+            - dynamodb:Scan
+          Resource:
+            - !GetAtt ProductsTable.Arn
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+            - dynamodb:Scan
+          Resource:
+            - !GetAtt OrdersTable.Arn
+
+  environment:
+    STAGE: ${self:provider.stage}
+    ORDERS_QUEUE_URL: !Ref OrdersSqs
+    PRODUCTS_TABLE: ${self:service}-products-${self:provider.stage}
+    ORDERS_TABLE: ${self:service}-orders-${self:provider.stage}
+
+functions:
+  createProduct:
+    handler: handlers/product-api.create_product
+    events:
+      - httpApi:
+          path: /products
+          method: post
+          
+
+  publishOrder:
+    handler: handlers/order-api.handler
+    description: Publish order
+    events:
+      - httpApi:
+          path: /publish
+          method: post
+
+  consumeOrder:
+    handler: handlers/order-processor.handler
+    description: Consuma comenzi din SQS
+    timeout: 30
+    events:
+      - sqs:
+          arn: !GetAtt OrdersSqs.Arn
+          batchSize: 10
+          maximumBatchingWindow: 5 
+          functionResponseType: ReportBatchItemFailures
+
+
+  listProducts:
+    handler: handlers/product-api.list_products
+    events:
+      - httpApi:
+          path: /products
+          method: get
+ 
+  listOrders:
+    handler: handlers/order-api.list_orders
+    events:
+      - httpApi:
+          path: /orders
+          method: get
+
+package:
+  patterns:
+    - '!**'
+    - 'handlers/**'
+
+resources:
+  Resources:
+
+    AppVPC:
+      Type: AWS::EC2::VPC
+      Properties:
+        CidrBlock: 10.1.0.0/16
+        EnableDnsSupport: true
+        EnableDnsHostnames: true
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-vpc
+
+    PrivateSubnet:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref AppVPC
+        CidrBlock: 10.1.10.0/24
+        AvailabilityZone: !Select [0, !GetAZs '']
+        Tags:
+          - Key: Name
+            Value: ${self:service}-private
+
+    PrivateRouteTable:
+      Type: AWS::EC2::RouteTable
+      Properties:
+        VpcId: !Ref AppVPC
+        Tags:
+          - Key: Name
+            Value: ${self:service}-private-rt
+
+    PrivateSubnetRouteTableAssociation:
+      Type: AWS::EC2::SubnetRouteTableAssociation
+      Properties:
+        SubnetId: !Ref PrivateSubnet
+        RouteTableId: !Ref PrivateRouteTable
+
+    OrdersSqs:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${self:provider.stage}-orders
+        VisibilityTimeout: 60
+        MessageRetentionPeriod: 345600
+
+    SQSEndpoint:
+      Type: AWS::EC2::VPCEndpoint
+      Properties:
+        VpcId: !Ref AppVPC
+        ServiceName: !Sub com.amazonaws.${AWS::Region}.sqs
+        VpcEndpointType: Interface
+        PrivateDnsEnabled: true
+        SubnetIds:
+          - !Ref PrivateSubnet
+        SecurityGroupIds:
+          - !Ref EndpointSecurityGroup
+
+    EndpointSecurityGroup:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Permit https from lambda to VPC endpoint
+        VpcId: !Ref AppVPC
+        SecurityGroupIngress:
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+    LambdaSecurityGroup:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: SG lambda din VPC
+        VpcId: !Ref AppVPC
+        SecurityGroupEgress:
+          - IpProtocol: '-1'
+            CidrIp: 0.0.0.0/0
+            Description: Allow all egress
+        Tags:
+          - Key: Name
+            Value: ${self:service}-lambda-sg
+
+    #------------------------------------------------------
+    ProductsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.PRODUCTS_TABLE}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: pk
+            AttributeType: S
+        KeySchema:
+          - AttributeName: pk
+            KeyType: HASH
+
+    OrdersTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.ORDERS_TABLE}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: pk
+            AttributeType: S
+        KeySchema:
+          - AttributeName: pk
+            KeyType: HASH
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: false
+        SSESpecification:
+          SSEEnabled: true
+        Tags:
+          - Key: environment
+            Value: ${self:provider.stage}
+          - Key: Project
+            Value: dynamodb-lab
+
+    DynamoDBEndpoint:
+      Type: AWS::EC2::VPCEndpoint
+      Properties:
+        VpcId: !Ref AppVPC
+        ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+        VpcEndpointType: Gateway
+        RouteTableIds:
+          - !Ref PrivateRouteTable
+
+    # S3Endpoint:
+    #   Type: AWS::EC2::VPCEndpoint
+    #   Properties:
+    #     VpcId: !Ref AppVPC
+    #     ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+    #     VpcEndpointType: Gateway
+    #     RouteTableIds:
+    #       - !Ref PrivateRouteTable
+
+  Outputs:
+    VpcId:
+      Value: !Ref AppVPC
+    OrdersSqsUrl:
+      Value: !Ref OrdersSqs
