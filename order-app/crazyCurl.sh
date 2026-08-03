@@ -1,0 +1,1 @@
+curl -X GET "https://vssps.dev.azure.com/calinpav21/_apis/connectiondata?api-version=6.0"

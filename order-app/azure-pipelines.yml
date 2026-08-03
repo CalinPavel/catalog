@@ -1,0 +1,92 @@
+trigger:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  AWS_REGION: 'eu-west-3'
+  NODE_VERSION: '20.x'
+  AWS_S3_BUCKET: 'order-app-frontend-ship'
+  CLOUDFRONT_DISTRIBUTION_ID: 'E22EY3T43WJGA3'
+  AWS_SC: 'order-app'
+  API_STACK: 'api-dev'
+
+stages:
+  - stage: Build
+    jobs:
+      - job: BuildJob
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+
+          - script: npm ci
+            displayName: 'Install'
+
+          - task: AWSShellScript@1
+            displayName: 'Resolve API endpoint'
+            inputs:
+              awsCredentials: '$(AWS_SC)'
+              regionName: '$(AWS_REGION)'
+              scriptType: 'inline'
+              inlineScript: |
+                set -euo pipefail
+                API_URL=`aws cloudformation describe-stacks \
+                  --stack-name $(API_STACK) \
+                  --query 'Stacks[0].Outputs[?OutputKey==\`HttpApiUrl\`].OutputValue' \
+                  --output text`
+                [ -n "$API_URL" ] && [ "$API_URL" != "None" ] || { echo "no output"; exit 1; }
+                echo "API: $API_URL"
+
+          - script: npm run build
+            displayName: 'Build'
+            env:
+              NEXT_PUBLIC_API_URL: $(RESOLVED_API_URL)
+
+          - script: |
+              set -e
+              test -d out || { echo "out/ missing — add output:'export' to next.config.js"; exit 1; }
+              grep -rq "execute-api" out/_next/static/ \
+                || { echo "API URL not baked into bundle"; exit 1; }
+              echo "Bundle OK"
+            displayName: 'Verify bundle'
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: '$(System.DefaultWorkingDirectory)/out'
+              artifact: 'web-build'
+
+  - stage: Deploy
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - job: DeployJob
+        steps:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifact: 'web-build'
+              path: '$(Pipeline.Workspace)/out'
+
+          - task: AWSShellScript@1
+            displayName: 'Sync + invalidate'
+            inputs:
+              awsCredentials: '$(AWS_SC)'
+              regionName: '$(AWS_REGION)'
+              scriptType: 'inline'
+              inlineScript: |
+                set -euo pipefail
+                SRC="$(Pipeline.Workspace)/out"
+
+                aws s3 sync "$SRC" "s3://$(AWS_S3_BUCKET)" --delete \
+                  --exclude "*.html" --exclude "*.json" \
+                  --cache-control "public,max-age=31536000,immutable"
+
+                aws s3 sync "$SRC" "s3://$(AWS_S3_BUCKET)" --delete \
+                  --exclude "*" --include "*.html" --include "*.json" \
+                  --cache-control "no-cache,must-revalidate"
+
+                aws cloudfront create-invalidation \
+                  --distribution-id "$(CLOUDFRONT_DISTRIBUTION_ID)" \
+                  --paths "/*"
